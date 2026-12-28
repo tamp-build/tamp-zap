@@ -93,6 +93,7 @@ var scan = Zap.Automation(s => s
 - The credential goes only to the target's own scheme, host and port, not to other sites a page or an API definition refers to.
 - If the variable is missing or empty inside ZAP, the plan fails before it scans anything.
 - The scan credential is replaced with `********` in the reports the plan writes. ZAP writes its report inside the container first; a script in the plan removes the credential and then puts the report in `WorkDirectory`. If that fails, the plan fails and no report is written. This covers the plans `ZapAutomationPlan` generates, not a report job you add yourself.
+- **Give a `Spa` scan a time limit of your own.** After the plan has succeeded and the report is written, ZAP 2.17.1 took between 7 and 70 seconds to exit in our runs, and in one run of five it did not exit at all. Use the CI job's timeout, or stop the container when the report is there.
 
 In a plan you write yourself, do not put `${VAR}` in a `replacer` rule: ZAP expands variables only in some fields (URLs, context paths, user credentials), and sends that text literally.
 
