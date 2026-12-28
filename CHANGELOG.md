@@ -15,6 +15,8 @@ Everything below was run against `ghcr.io/zaproxy/zaproxy:stable` (ZAP 2.17.1), 
 
 - **The credential in those plans would have been sent as the literal text `${ZAP_AUTH_TOKEN}`** (#21), because ZAP does not expand variables in replacer rules. The plans no longer use one. They carry a small ZAP HTTP Sender script that reads the environment variable inside ZAP and adds the bearer token or the cookie.
 
+  The scan credential is replaced with `********` in the reports the plan writes. If that cannot be done, the plan fails and writes no report.
+
   The credential now goes only to the target's own scheme, host and port, and `Spa` keeps a request's other cookies. If the variable is missing or empty in ZAP's environment, the plan fails before scanning, where it would otherwise have scanned only what answers without a login.
 
 - **`Api` never imported an OpenAPI definition, and with `graphql: true` always ended with exit code 2** (#22). It gave `openapi` a parameter that job does not have (`endpoint`, now `apiUrl` or `apiFile`) and `graphql` one that it does not have (`context`, now gone). OpenAPI requests now go to `target` even when the definition names another server.

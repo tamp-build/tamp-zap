@@ -181,15 +181,55 @@ public class ZapAutomationPlanTests
     {
         foreach (var yaml in CredentialProfiles())
         {
-            var jobs = Lines(yaml).Where(l => l.StartsWith("- type: ", StringComparison.Ordinal)).Select(l => l[8..]).ToList();
-            Assert.Equal(["script", "script", "script"], jobs.Take(3));
-            Assert.DoesNotContain("script", jobs.Skip(3));
-
-            Assert.Contains("action: run", yaml, StringComparison.Ordinal);
-            Assert.Contains("if (!credential) throw new Error(", yaml, StringComparison.Ordinal);
+            Assert.Equal(
+                ["add tamp-credential-check", "run tamp-credential-check", "add tamp-credential"],
+                Jobs(yaml).Take(3));
+            Assert.Contains("if (!credential || !credential.trim()) throw new Error(", yaml, StringComparison.Ordinal);
             Assert.Contains("type: httpsender", yaml, StringComparison.Ordinal);
             // The credential is for the target only, never for a third-party host a page refers to.
             Assert.Contains("if (siteOf(headers.getURI()) !== target) return;", yaml, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void Credential_profiles_publish_the_report_only_through_the_scrub_script()
+    {
+        foreach (var yaml in CredentialProfiles())
+        {
+            // The SARIF template writes each request's Cookie header as it was sent, so ZAP's own
+            // file must not land in the work directory, and the scrub has to be the last thing run.
+            Assert.Equal(["report", "add tamp-credential-scrub", "run tamp-credential-scrub"], Jobs(yaml).TakeLast(3));
+            Assert.Single(Jobs(yaml), "report");
+            Assert.Contains("reportDir: /tmp/tamp-zap-report", Parameters(yaml, "report"));
+            Assert.Contains("var raw = Paths.get(\"/tmp/tamp-zap-report\");", yaml, StringComparison.Ordinal);
+            Assert.Contains("Paths.get(\"/zap/wrk\").resolve(raw.relativize(file))", yaml, StringComparison.Ordinal);
+            Assert.Contains("throw new Error(\"the credential is still in the report\")", yaml, StringComparison.Ordinal);
+            Assert.DoesNotContain("failureLevel", yaml, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void The_scrub_script_looks_for_the_variable_that_was_sent()
+    {
+        const string read = "getenv(\"MY_SECRET\")";
+        foreach (var yaml in new[]
+        {
+            ZapAutomationPlan.Api(Target, "spec.json", tokenEnvVar: "MY_SECRET"),
+            ZapAutomationPlan.GraphQl(Target, $"{Target}/graphql", tokenEnvVar: "MY_SECRET"),
+            ZapAutomationPlan.Spa(Target, cookieEnvVar: "MY_SECRET"),
+        })
+        {
+            Assert.Contains(read, yaml[yaml.IndexOf("name: tamp-credential-scrub", StringComparison.Ordinal)..], StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void Profiles_without_a_credential_write_the_report_directly()
+    {
+        foreach (var yaml in new[] { ZapAutomationPlan.Anonymous(Target), ZapAutomationPlan.Active(Target) })
+        {
+            Assert.Contains("reportDir: /zap/wrk", Parameters(yaml, "report"));
+            Assert.DoesNotContain("type: script", yaml, StringComparison.Ordinal);
         }
     }
 
@@ -388,6 +428,20 @@ public class ZapAutomationPlanTests
 
     private static List<string> Lines(string yaml) =>
         [.. yaml.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0)];
+
+    /// <summary>The plan's jobs in order: the type, or for a script job its action and script name.</summary>
+    private static List<string> Jobs(string yaml)
+    {
+        var jobs = new List<string>();
+        foreach (var line in Lines(yaml))
+        {
+            if (line.StartsWith("- type: ", StringComparison.Ordinal)) jobs.Add(line[8..]);
+            else if (jobs.LastOrDefault() == "script" && line.StartsWith("action: ", StringComparison.Ordinal)) jobs[^1] = line[8..];
+            else if (line.StartsWith("name: tamp-", StringComparison.Ordinal)) jobs[^1] += " " + line[6..];
+        }
+
+        return jobs;
+    }
 
     /// <summary>The parameter lines of the one job of this type.</summary>
     private static List<string> Parameters(string yaml, string jobType) =>

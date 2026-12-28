@@ -41,6 +41,13 @@ namespace Tamp.Zap;
 /// is missing or empty in ZAP's environment, the plan fails before it scans anything.
 /// </para>
 /// <para>
+/// <strong>Nor in the report.</strong> ZAP's SARIF holds whole requests and responses. In the
+/// credential profiles ZAP writes it to a private directory first; the plan then replaces the
+/// credential with <c>********</c> and only then puts the report in the work directory. If that
+/// fails, the plan fails and there is no report. Everything else the target sent or was sent,
+/// its other cookies included, stays in the report.
+/// </para>
+/// <para>
 /// <strong>Active scanning writes.</strong> <see cref="Api"/>, <see cref="GraphQl"/> and <see cref="Spa"/>
 /// submit forms and fuzz parameters — they WILL create, modify, and delete data through
 /// whatever endpoints they reach. Point them at disposable environments only.
@@ -218,7 +225,7 @@ public static class ZapAutomationPlan
             return GraphQl(target, apiDefinitionUrl, reportFile: reportFile, tokenEnvVar: tokenEnvVar, excludePaths: excludePaths);
 
         var sb = new StringBuilder();
-        WriteApiStart(sb, target, tokenEnvVar, excludePaths);
+        WriteApiStart(sb, target, tokenEnvVar, reportFile, excludePaths);
         sb.AppendLine("  - type: openapi");
         sb.AppendLine("    parameters:");
         sb.AppendLine("      context: api");
@@ -227,7 +234,7 @@ public static class ZapAutomationPlan
         // environment, and rejects a definition file that names none. No trailing slash:
         // ZAP would take it as a path and drop the definition's own.
         sb.AppendLine($"      targetUrl: \"{Escape(target.TrimEnd('/'))}\"");
-        WriteApiEnd(sb, reportFile);
+        WriteApiEnd(sb, tokenEnvVar, reportFile);
         return sb.ToString();
     }
 
@@ -263,35 +270,36 @@ public static class ZapAutomationPlan
         ArgumentNullException.ThrowIfNull(tokenEnvVar);
 
         var sb = new StringBuilder();
-        WriteApiStart(sb, target, tokenEnvVar, excludePaths);
+        WriteApiStart(sb, target, tokenEnvVar, reportFile, excludePaths);
         sb.AppendLine("  - type: graphql");
         sb.AppendLine("    parameters:");
         sb.AppendLine($"      endpoint: \"{Escape(endpointUrl)}\"");
         if (!string.IsNullOrEmpty(schemaUrl)) sb.AppendLine($"      schemaUrl: \"{Escape(schemaUrl)}\"");
         if (!string.IsNullOrEmpty(schemaFile)) sb.AppendLine($"      schemaFile: \"{Escape(schemaFile)}\"");
-        WriteApiEnd(sb, reportFile);
+        WriteApiEnd(sb, tokenEnvVar, reportFile);
         return sb.ToString();
     }
 
-    private static void WriteApiStart(StringBuilder sb, string target, string tokenEnvVar, IEnumerable<string>? excludePaths)
+    private static void WriteApiStart(
+        StringBuilder sb, string target, string tokenEnvVar, string reportFile, IEnumerable<string>? excludePaths)
     {
         WriteEnv(sb, "api", target, excludePaths);
         sb.AppendLine("jobs:");
         // Before the import, so the token rides on the spec fetch as well as on each scanned request.
-        WriteCredentialScripts(sb, target, tokenEnvVar,
+        WriteCredentialScripts(sb, target, tokenEnvVar, reportFile,
         [
             "headers.setHeader(\"Authorization\", \"Bearer \" + credential);",
         ]);
     }
 
-    private static void WriteApiEnd(StringBuilder sb, string reportFile)
+    private static void WriteApiEnd(StringBuilder sb, string tokenEnvVar, string reportFile)
     {
         sb.AppendLine("  - type: activeScan");
         sb.AppendLine("    parameters:");
         sb.AppendLine("      context: api");
         sb.AppendLine("      maxRuleDurationInMins: 5");
         sb.AppendLine("      maxScanDurationInMins: 60");
-        WriteReport(sb, reportFile);
+        WriteScrubbedReport(sb, tokenEnvVar, reportFile);
     }
 
     // A value starting with a variable is taken as a URL: ZAP expands ${VAR} in apiUrl.
@@ -329,7 +337,7 @@ public static class ZapAutomationPlan
         var sb = new StringBuilder();
         WriteEnv(sb, "spa", target, excludePaths);
         sb.AppendLine("jobs:");
-        WriteCredentialScripts(sb, target, cookieEnvVar,
+        WriteCredentialScripts(sb, target, cookieEnvVar, reportFile,
         [
             $"var name = {JsString(cookieName)};",
             "var cookies = String(headers.getHeader(\"Cookie\") || \"\").split(\";\")",
@@ -353,7 +361,7 @@ public static class ZapAutomationPlan
         sb.AppendLine("      context: spa");
         sb.AppendLine("      maxRuleDurationInMins: 5");
         sb.AppendLine("      maxScanDurationInMins: 60");
-        WriteReport(sb, reportFile);
+        WriteScrubbedReport(sb, cookieEnvVar, reportFile);
         return sb.ToString();
     }
 
@@ -400,7 +408,8 @@ public static class ZapAutomationPlan
     /// ZAP expands <c>${VAR}</c> only in the fields that ask for it, and replacer rules are not
     /// among them. A script reads the environment itself, so the value stays out of the plan.
     /// </remarks>
-    private static void WriteCredentialScripts(StringBuilder sb, string target, string envVar, string[] apply)
+    private static void WriteCredentialScripts(
+        StringBuilder sb, string target, string envVar, string reportFile, string[] apply)
     {
         // Scheme, host and port of a URL, without a default port. The target may itself hold
         // ${VAR}, which ZAP expands in the context's urls but not in a script.
@@ -421,14 +430,16 @@ public static class ZapAutomationPlan
         WriteAddScript(sb, "standalone", "tamp-credential-check",
         [
             .. prelude,
-            $"if (!credential) throw new Error({JsString($"environment variable {envVar} is not set in ZAP's environment")});",
+            $"if (!credential || !credential.trim()) throw new Error({JsString($"environment variable {envVar} is not set in ZAP's environment")});",
             "if (!target) throw new Error(\"the target is not an http(s) URL\");",
+            // ZAP does not create the directory it writes a report to. Empty it, so that only
+            // this run's report is published.
+            .. ReportFiles,
+            $"Files.createDirectories(raw.resolve({JsString(reportFile)}).getParent());",
+            "Files.createDirectories(raw);",
+            "reports().forEach(function (file) { Files.delete(file); });",
         ]);
-        sb.AppendLine("  - type: script");
-        sb.AppendLine("    parameters:");
-        sb.AppendLine("      action: run");
-        sb.AppendLine("      type: standalone");
-        sb.AppendLine("      name: tamp-credential-check");
+        WriteRunScript(sb, "tamp-credential-check");
         WriteAddScript(sb, "httpsender", "tamp-credential",
         [
             .. prelude,
@@ -439,6 +450,97 @@ public static class ZapAutomationPlan
             "}",
             "function responseReceived(msg, initiator, helper) {}",
         ]);
+    }
+
+    // Where ZAP writes the report of a scan that carried a credential: inside the container, not in
+    // the mounted work directory.
+    private const string RawReportDir = "/tmp/tamp-zap-report";
+
+    private static readonly string[] ReportFiles =
+    [
+        "var Files = Java.type(\"java.nio.file.Files\");",
+        "var Paths = Java.type(\"java.nio.file.Paths\");",
+        $"var raw = Paths.get({JsString(RawReportDir)});",
+        "function reports() {",
+        "  return Java.from(Files.walk(raw).filter(function (p) { return Files.isRegularFile(p); }).toArray());",
+        "}",
+    ];
+
+    /// <summary>
+    /// Emit the report job of a scan that carried a credential, and the script that publishes the
+    /// report to the work directory without it.
+    /// </summary>
+    /// <remarks>
+    /// The script works on the parsed JSON, so the result is valid whatever the credential is. It
+    /// finds the value also where the target sent it back in another spelling: percent-encoded, as
+    /// an HTML entity, JSON-escaped, or in a body ZAP wrote as base64. A throw fails the plan, and
+    /// the report has then not reached the work directory.
+    /// </remarks>
+    private static void WriteScrubbedReport(StringBuilder sb, string envVar, string reportFile)
+    {
+        WriteReport(sb, reportFile, RawReportDir);
+        WriteAddScript(sb, "standalone", "tamp-credential-scrub",
+        [
+            .. ReportFiles,
+            $"var credential = String(Java.type(\"java.lang.System\").getenv({JsString(envVar)})).trim();",
+            .. """
+               var entities = { "&": "amp", "<": "lt", ">": "gt", "\"": "quot", "'": "apos" };
+               var pattern = new RegExp(Array.from(credential).map(function (c) {
+                 var code = c.codePointAt(0), hex = code.toString(16);
+                 var percent = code < 128 ? "%" + hex.padStart(2, "0") : encodeURIComponent(c);
+                 return "(?:" + percent + "|&#0*" + code + ";|&#x0*" + hex + ";|\\\\+u" + hex.padStart(4, "0")
+                   + (entities[c] ? "|&" + entities[c] + ";" : "")
+                   + "|\\\\*" + c.replace(/[$.*+?^{}()|[\]\\\/-]/g, "\\$&") + ")";
+               }).join(""), "gi");
+               var Base64 = Java.type("java.util.Base64");
+               var JavaString = Java.type("java.lang.String");
+               function scrubText(text) { return text.replace(pattern, "********"); }
+               function scrubBinary(text) {
+                 var body;
+                 try { body = String(new JavaString(Base64.getDecoder().decode(text), "ISO-8859-1")); }
+                 catch (e) { return scrubText(text); }
+                 var clean = scrubText(body);
+                 return clean === body ? text : Base64.getEncoder().encodeToString(new JavaString(clean).getBytes("ISO-8859-1"));
+               }
+               function scrub(value, key) {
+                 if (typeof value === "string") return key === "binary" ? scrubBinary(value) : scrubText(value);
+                 if (Array.isArray(value)) return value.map(function (v) { return scrub(v); });
+                 if (value === null || typeof value !== "object") return value;
+                 var result = {};
+                 Object.keys(value).forEach(function (k) { result[scrubText(k)] = scrub(value[k], k); });
+                 return result;
+               }
+               function parse(file) {
+                 // The parser's own message can quote the report.
+                 try { return JSON.parse(Files.readString(file)); }
+                 catch (e) { throw new Error("the report is not valid JSON, so the credential cannot be removed from it"); }
+               }
+               var files = reports();
+               if (files.length === 0) throw new Error("ZAP wrote no report");
+               files.forEach(function (file) {
+                 try {
+                   var clean = JSON.stringify(scrub(parse(file)), null, 2);
+                   if (clean.indexOf(credential) >= 0) throw new Error("the credential is still in the report");
+                   var published = Paths.get("/zap/wrk").resolve(raw.relativize(file));
+                   Files.createDirectories(published.getParent());
+                   Files.writeString(published, clean);
+                   print("Report without the credential: " + published);
+                 } finally {
+                   Files.delete(file);
+                 }
+               });
+               """.ReplaceLineEndings("\n").Split('\n'),
+        ]);
+        WriteRunScript(sb, "tamp-credential-scrub");
+    }
+
+    private static void WriteRunScript(StringBuilder sb, string name)
+    {
+        sb.AppendLine("  - type: script");
+        sb.AppendLine("    parameters:");
+        sb.AppendLine("      action: run");
+        sb.AppendLine("      type: standalone");
+        sb.AppendLine($"      name: {name}");
     }
 
     private static void WriteAddScript(StringBuilder sb, string type, string name, IEnumerable<string> lines)
@@ -464,12 +566,12 @@ public static class ZapAutomationPlan
         sb.AppendLine($"      maxDuration: {minutes}");
     }
 
-    private static void WriteReport(StringBuilder sb, string reportFile)
+    private static void WriteReport(StringBuilder sb, string reportFile, string reportDir = "/zap/wrk")
     {
         sb.AppendLine("  - type: report");
         sb.AppendLine("    parameters:");
         sb.AppendLine($"      template: {SarifTemplate}");
-        sb.AppendLine("      reportDir: /zap/wrk");
+        sb.AppendLine($"      reportDir: {reportDir}");
         sb.AppendLine($"      reportFile: \"{Escape(reportFile)}\"");
     }
 

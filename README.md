@@ -89,9 +89,10 @@ var scan = Zap.Automation(s => s
     .SetSecretEnvironmentVariable(ZapAutomationPlan.DefaultTokenEnvVar, ApiToken));
 ```
 
-- `Api` and `GraphQl` send `Authorization: Bearer <value>`; the variable holds the token alone. `Spa` sends the cookie `<cookieName>=<value>` and keeps the request's other cookies; the variable holds the cookie's value alone.
+- `Api` and `GraphQl` send `Authorization: Bearer <value>`; the variable holds the token alone. `Spa` sends the cookie `<cookieName>=<value>` and keeps the request's other cookies; the variable holds the cookie's value alone. If the target itself sets a cookie of that name during the scan, a few of ZAP's requests carry the target's value instead.
 - The credential goes only to the target's own scheme, host and port, not to other sites a page or an API definition refers to.
 - If the variable is missing or empty inside ZAP, the plan fails before it scans anything.
+- The scan credential is replaced with `********` in the reports the plan writes. ZAP writes its report inside the container first; a script in the plan removes the credential and then puts the report in `WorkDirectory`. If that fails, the plan fails and no report is written. This covers the plans `ZapAutomationPlan` generates, not a report job you add yourself.
 
 In a plan you write yourself, do not put `${VAR}` in a `replacer` rule: ZAP expands variables only in some fields (URLs, context paths, user credentials), and sends that text literally.
 
@@ -150,6 +151,8 @@ The `bare` image omits the packaged scan scripts — fine for `Zap.Automation`, 
 ## SARIF output
 
 ZAP's reports add-on ships a `sarif-json` template, so no conversion step is needed. The SARIF carries the full DAST payload: `webRequest` / `webResponse`, the attack payload under `properties`, evidence snippets, and CWE taxonomy mappings.
+
+**Handle scan reports as data from the target.** They contain whole requests and responses: URLs, headers, the target's own cookies and `Set-Cookie` values (including any session it issued during the scan), and response bodies. Only the scan credential itself is removed. Store and share reports accordingly.
 
 If the report job reports an unknown template, the image's reports add-on predates SARIF support — update the add-on or move to a current `:stable`.
 
