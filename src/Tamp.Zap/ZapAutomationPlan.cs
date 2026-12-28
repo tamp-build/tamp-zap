@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 
 namespace Tamp.Zap;
 
@@ -24,18 +25,23 @@ namespace Tamp.Zap;
 ///   <item><see cref="Anonymous"/> — no credentials. Asserts that nothing outside the
 ///   intended public allow-list answers. Passive only, so it's safe anywhere.</item>
 ///   <item><see cref="Api"/> — imports an OpenAPI/GraphQL definition and active-scans
-///   it with a bearer token injected on every request.</item>
+///   it with a bearer token added to every request to the target. <see cref="GraphQl"/> is
+///   the same scan with a separate GraphQL schema location.</item>
 ///   <item><see cref="Spa"/> — AJAX-spiders a JS front end with a session cookie, then
 ///   active-scans. The classic spider can't discover client-routed pages.</item>
 /// </list>
 /// <para>
-/// <strong>Secrets never go in the file.</strong> Token and cookie profiles emit a
-/// <c>${VAR}</c> placeholder that ZAP substitutes from the environment at run time.
-/// Pair with <c>SetSecretEnvironmentVariable(name)</c> so the value is forwarded by
-/// name and stays out of both the plan file and the OS process table.
+/// <strong>Secrets never go in the file.</strong> Token and cookie profiles name an
+/// environment variable. A small ZAP HTTP Sender script in the plan reads it inside ZAP
+/// and adds the credential to each request for the target's own scheme, host and port;
+/// requests to any other site do not get it. (ZAP does not expand <c>${VAR}</c> in
+/// replacer rules, so a placeholder there would be sent literally.)
+/// Pair with <c>SetSecretEnvironmentVariable</c> so the value is forwarded by
+/// name and stays out of both the plan file and the OS process table. If the variable
+/// is missing or empty in ZAP's environment, the plan fails before it scans anything.
 /// </para>
 /// <para>
-/// <strong>Active scanning writes.</strong> <see cref="Api"/> and <see cref="Spa"/>
+/// <strong>Active scanning writes.</strong> <see cref="Api"/>, <see cref="GraphQl"/> and <see cref="Spa"/>
 /// submit forms and fuzz parameters — they WILL create, modify, and delete data through
 /// whatever endpoints they reach. Point them at disposable environments only.
 /// </para>
@@ -84,10 +90,10 @@ public static class ZapAutomationPlan
         @".*-[0-9a-zA-Z_-]{8,}\.(js|css|map)$",
     ];
 
-    /// <summary>Conventional env var name for a bearer token placeholder.</summary>
+    /// <summary>Conventional name of the environment variable holding a bearer token.</summary>
     public const string DefaultTokenEnvVar = "ZAP_AUTH_TOKEN";
 
-    /// <summary>Conventional env var name for a session cookie placeholder.</summary>
+    /// <summary>Conventional name of the environment variable holding a session cookie's value.</summary>
     public const string DefaultCookieEnvVar = "ZAP_SESSION_COOKIE";
 
     /// <summary>
@@ -176,14 +182,22 @@ public static class ZapAutomationPlan
 
     /// <summary>
     /// API profile — import an API definition, then active-scan it with a bearer
-    /// token injected on every request.
+    /// token added to every request to the target.
     /// </summary>
-    /// <param name="target">Base URL of the API.</param>
-    /// <param name="apiDefinitionUrl">URL (or container path) of the OpenAPI / GraphQL definition.</param>
+    /// <param name="target">
+    /// Base URL of the API. OpenAPI requests are sent here, whatever server the definition names;
+    /// if this URL has no path, the path of the definition's server is kept.
+    /// </param>
+    /// <param name="apiDefinitionUrl">
+    /// OpenAPI: the definition's <c>http(s)</c> URL, or its path as ZAP sees it (a relative path is
+    /// resolved against the plan file). With <paramref name="graphql"/>: the GraphQL
+    /// <em>endpoint</em> URL, whose schema ZAP reads by introspection. To give a schema location,
+    /// use <see cref="GraphQl"/>.
+    /// </param>
     /// <param name="reportFile">SARIF report filename, relative to the plan's work dir.</param>
     /// <param name="tokenEnvVar">
-    /// Environment variable holding the bearer token. Emitted as a <c>${VAR}</c>
-    /// placeholder — the value is never written to the plan.
+    /// Environment variable holding the bearer token, without the <c>Bearer</c> prefix. ZAP reads
+    /// it at run time — the value is never written to the plan.
     /// </param>
     /// <param name="graphql">True to import as GraphQL rather than OpenAPI.</param>
     /// <param name="excludePaths">URL path globs to exclude from the scan. Optional.</param>
@@ -200,33 +214,91 @@ public static class ZapAutomationPlan
         ArgumentNullException.ThrowIfNull(reportFile);
         ArgumentNullException.ThrowIfNull(tokenEnvVar);
 
+        if (graphql)
+            return GraphQl(target, apiDefinitionUrl, reportFile: reportFile, tokenEnvVar: tokenEnvVar, excludePaths: excludePaths);
+
         var sb = new StringBuilder();
-        WriteEnv(sb, "api", target, excludePaths);
-        sb.AppendLine("jobs:");
-        // replacer runs before every request, so the token rides on the spec
-        // fetch and each scanned request alike.
-        sb.AppendLine("  - type: replacer");
-        sb.AppendLine("    parameters:");
-        sb.AppendLine("      deleteAllRules: true");
-        sb.AppendLine("    rules:");
-        sb.AppendLine("      - description: bearer-token");
-        sb.AppendLine("        matchType: request_header");
-        sb.AppendLine("        matchString: Authorization");
-        sb.AppendLine("        matchRegex: false");
-        sb.AppendLine($"        replacementString: \"Bearer ${{{tokenEnvVar}}}\"");
-        sb.AppendLine("        tokenProcessing: false");
-        sb.AppendLine($"  - type: {(graphql ? "graphql" : "openapi")}");
+        WriteApiStart(sb, target, tokenEnvVar, excludePaths);
+        sb.AppendLine("  - type: openapi");
         sb.AppendLine("    parameters:");
         sb.AppendLine("      context: api");
-        sb.AppendLine($"      endpoint: \"{Escape(apiDefinitionUrl)}\"");
+        sb.AppendLine($"      {(IsUrl(apiDefinitionUrl) ? "apiUrl" : "apiFile")}: \"{Escape(apiDefinitionUrl)}\"");
+        // Without this ZAP calls the server the definition names, which can be another
+        // environment, and rejects a definition file that names none. No trailing slash:
+        // ZAP would take it as a path and drop the definition's own.
+        sb.AppendLine($"      targetUrl: \"{Escape(target.TrimEnd('/'))}\"");
+        WriteApiEnd(sb, reportFile);
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// GraphQL profile — import a GraphQL schema, then active-scan the endpoint with a bearer
+    /// token added to every request to the target.
+    /// </summary>
+    /// <param name="target">Base URL of the API.</param>
+    /// <param name="endpointUrl">URL of the GraphQL endpoint.</param>
+    /// <param name="schemaUrl">URL of the schema. Omit both schema arguments to use introspection on the endpoint.</param>
+    /// <param name="schemaFile">
+    /// Path of a schema file as ZAP sees it; a relative path is resolved against the plan file.
+    /// ZAP uses it in preference to <paramref name="schemaUrl"/>.
+    /// </param>
+    /// <param name="reportFile">SARIF report filename, relative to the plan's work dir.</param>
+    /// <param name="tokenEnvVar">
+    /// Environment variable holding the bearer token, without the <c>Bearer</c> prefix. ZAP reads
+    /// it at run time — the value is never written to the plan.
+    /// </param>
+    /// <param name="excludePaths">Regexes to keep out of the context. Optional.</param>
+    public static string GraphQl(
+        string target,
+        string endpointUrl,
+        string? schemaUrl = null,
+        string? schemaFile = null,
+        string reportFile = "zap-api.sarif",
+        string tokenEnvVar = DefaultTokenEnvVar,
+        IEnumerable<string>? excludePaths = null)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(endpointUrl);
+        ArgumentNullException.ThrowIfNull(reportFile);
+        ArgumentNullException.ThrowIfNull(tokenEnvVar);
+
+        var sb = new StringBuilder();
+        WriteApiStart(sb, target, tokenEnvVar, excludePaths);
+        sb.AppendLine("  - type: graphql");
+        sb.AppendLine("    parameters:");
+        sb.AppendLine($"      endpoint: \"{Escape(endpointUrl)}\"");
+        if (!string.IsNullOrEmpty(schemaUrl)) sb.AppendLine($"      schemaUrl: \"{Escape(schemaUrl)}\"");
+        if (!string.IsNullOrEmpty(schemaFile)) sb.AppendLine($"      schemaFile: \"{Escape(schemaFile)}\"");
+        WriteApiEnd(sb, reportFile);
+        return sb.ToString();
+    }
+
+    private static void WriteApiStart(StringBuilder sb, string target, string tokenEnvVar, IEnumerable<string>? excludePaths)
+    {
+        WriteEnv(sb, "api", target, excludePaths);
+        sb.AppendLine("jobs:");
+        // Before the import, so the token rides on the spec fetch as well as on each scanned request.
+        WriteCredentialScripts(sb, target, tokenEnvVar,
+        [
+            "headers.setHeader(\"Authorization\", \"Bearer \" + credential);",
+        ]);
+    }
+
+    private static void WriteApiEnd(StringBuilder sb, string reportFile)
+    {
         sb.AppendLine("  - type: activeScan");
         sb.AppendLine("    parameters:");
         sb.AppendLine("      context: api");
         sb.AppendLine("      maxRuleDurationInMins: 5");
         sb.AppendLine("      maxScanDurationInMins: 60");
         WriteReport(sb, reportFile);
-        return sb.ToString();
     }
+
+    // A value starting with a variable is taken as a URL: ZAP expands ${VAR} in apiUrl.
+    private static bool IsUrl(string value) =>
+        value.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+        || value.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+        || value.StartsWith("${", StringComparison.Ordinal);
 
     /// <summary>
     /// SPA profile — AJAX-spider a JavaScript front end with a session cookie, then
@@ -236,8 +308,8 @@ public static class ZapAutomationPlan
     /// <param name="reportFile">SARIF report filename, relative to the plan's work dir.</param>
     /// <param name="cookieName">Session cookie name (e.g. the app's auth cookie).</param>
     /// <param name="cookieEnvVar">
-    /// Environment variable holding the cookie value. Emitted as a <c>${VAR}</c>
-    /// placeholder — the value is never written to the plan.
+    /// Environment variable holding the cookie's value, without its name. ZAP reads it at run
+    /// time — the value is never written to the plan. Other cookies on a request are kept.
     /// </param>
     /// <param name="ajaxMinutes">AJAX spider budget. Default 5.</param>
     /// <param name="excludePaths">URL path globs to exclude from the scan. Optional.</param>
@@ -257,16 +329,14 @@ public static class ZapAutomationPlan
         var sb = new StringBuilder();
         WriteEnv(sb, "spa", target, excludePaths);
         sb.AppendLine("jobs:");
-        sb.AppendLine("  - type: replacer");
-        sb.AppendLine("    parameters:");
-        sb.AppendLine("      deleteAllRules: true");
-        sb.AppendLine("    rules:");
-        sb.AppendLine("      - description: session-cookie");
-        sb.AppendLine("        matchType: request_header");
-        sb.AppendLine("        matchString: Cookie");
-        sb.AppendLine("        matchRegex: false");
-        sb.AppendLine($"        replacementString: \"{Escape(cookieName)}=${{{cookieEnvVar}}}\"");
-        sb.AppendLine("        tokenProcessing: false");
+        WriteCredentialScripts(sb, target, cookieEnvVar,
+        [
+            $"var name = {JsString(cookieName)};",
+            "var cookies = String(headers.getHeader(\"Cookie\") || \"\").split(\";\")",
+            "  .map(function (c) { return c.trim(); })",
+            "  .filter(function (c) { return c && c.split(\"=\")[0] !== name; });",
+            "headers.setHeader(\"Cookie\", cookies.concat(name + \"=\" + credential).join(\"; \"));",
+        ]);
         WriteSpider(sb, "spa", 2);
         // A React/Vue front end routes client-side; the classic spider only sees
         // the shell, so the AJAX spider is mandatory rather than optional here.
@@ -321,6 +391,70 @@ public static class ZapAutomationPlan
         sb.AppendLine("    failOnError: true");
         sb.AppendLine("    progressToStdout: true");
     }
+
+    /// <summary>
+    /// Emit the jobs that put a credential on every request to the target: a check that stops the
+    /// plan if ZAP was not given the variable, then the HTTP Sender script itself.
+    /// </summary>
+    /// <remarks>
+    /// ZAP expands <c>${VAR}</c> only in the fields that ask for it, and replacer rules are not
+    /// among them. A script reads the environment itself, so the value stays out of the plan.
+    /// </remarks>
+    private static void WriteCredentialScripts(StringBuilder sb, string target, string envVar, string[] apply)
+    {
+        // Scheme, host and port of a URL, without a default port. The target may itself hold
+        // ${VAR}, which ZAP expands in the context's urls but not in a script.
+        string[] prelude =
+        [
+            "var System = Java.type(\"java.lang.System\");",
+            $"var credential = System.getenv({JsString(envVar)});",
+            "function siteOf(url) {",
+            "  var m = /^(https?):\\/\\/([^\\/?#]+)/i.exec(String(url));",
+            "  if (!m) return null;",
+            "  var scheme = m[1].toLowerCase();",
+            "  return scheme + \"://\" + m[2].toLowerCase().replace(scheme === \"https\" ? /:443$/ : /:80$/, \"\");",
+            "}",
+            $"var target = siteOf({JsString(target)}.replace(/\\$\\{{([^}}]+)\\}}/g,",
+            "  function (all, name) { return System.getenv(name) || all; }));",
+        ];
+
+        WriteAddScript(sb, "standalone", "tamp-credential-check",
+        [
+            .. prelude,
+            $"if (!credential) throw new Error({JsString($"environment variable {envVar} is not set in ZAP's environment")});",
+            "if (!target) throw new Error(\"the target is not an http(s) URL\");",
+        ]);
+        sb.AppendLine("  - type: script");
+        sb.AppendLine("    parameters:");
+        sb.AppendLine("      action: run");
+        sb.AppendLine("      type: standalone");
+        sb.AppendLine("      name: tamp-credential-check");
+        WriteAddScript(sb, "httpsender", "tamp-credential",
+        [
+            .. prelude,
+            "function sendingRequest(msg, initiator, helper) {",
+            "  var headers = msg.getRequestHeader();",
+            "  if (siteOf(headers.getURI()) !== target) return;",
+            .. apply.Select(l => "  " + l),
+            "}",
+            "function responseReceived(msg, initiator, helper) {}",
+        ]);
+    }
+
+    private static void WriteAddScript(StringBuilder sb, string type, string name, IEnumerable<string> lines)
+    {
+        sb.AppendLine("  - type: script");
+        sb.AppendLine("    parameters:");
+        sb.AppendLine("      action: add");
+        sb.AppendLine($"      type: {type}");
+        sb.AppendLine("      engine: \"ECMAScript : Graal.js\"");
+        sb.AppendLine($"      name: {name}");
+        sb.AppendLine("      inline: |");
+        foreach (var line in lines) sb.AppendLine("        " + line);
+    }
+
+    // A JSON string is a JavaScript string literal, and the default encoder leaves it ASCII on one line.
+    private static string JsString(string value) => $"\"{JsonEncodedText.Encode(value)}\"";
 
     private static void WriteSpider(StringBuilder sb, string contextName, int minutes)
     {

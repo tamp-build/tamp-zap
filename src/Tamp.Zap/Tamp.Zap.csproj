@@ -8,7 +8,7 @@
 
   <PropertyGroup Label="Package">
     <PackageId>Tamp.Zap</PackageId>
-    <Description>Tamp CommandPlan wrappers for the ZAP DAST scanner (Apache-2.0). Drives the Automation Framework (declarative YAML plans covering contexts/auth, OpenAPI import, spider, AJAX spider, active scan, and native SARIF reporting) plus the packaged baseline/full/api scan scripts. Runs via the official Docker image by default — no JRE required on the runner — or against a local zap.sh install. Host-to-container path translation and env-var secret substitution included. Feeds SARIF straight into the Tamp security pipeline.</Description>
+    <Description>Tamp CommandPlan wrappers for the ZAP DAST scanner (Apache-2.0). Drives the Automation Framework (declarative YAML plans covering contexts/auth, OpenAPI import, spider, AJAX spider, active scan, and native SARIF reporting) plus the packaged baseline/full/api scan scripts. Runs via the official Docker image by default — no JRE required on the runner — or against a local zap.sh install. Host-to-container path translation and secret forwarding by environment variable name included. Feeds SARIF straight into the Tamp security pipeline.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <IsPackable>true</IsPackable>
   </PropertyGroup>

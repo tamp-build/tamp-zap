@@ -34,11 +34,12 @@ public enum ZapRunMode
 /// </para>
 /// <para>
 /// <strong>Secrets.</strong> Never bake a bearer token or session cookie into a plan
-/// file. The ZAP Automation Framework substitutes <c>${VAR}</c> from the process
-/// environment, so put a placeholder in the plan and pass the value through
-/// <c>SetSecretEnvironmentVariable</c>. In Docker mode those names are
-/// forwarded with <c>-e NAME</c> (value inherited from the runner's environment,
-/// so it never lands in the OS process table or the plan file).
+/// file. The plans <see cref="ZapAutomationPlan"/> generates read the credential from an
+/// environment variable inside ZAP; pass it through <c>SetSecretEnvironmentVariable</c>.
+/// In Docker mode the name is forwarded with <c>-e NAME</c> (value inherited from the
+/// docker client's environment, so it never lands in the OS process table or the plan
+/// file). In a plan of your own, note that ZAP expands <c>${VAR}</c> only in some fields
+/// (URLs, context paths, user credentials) and not in replacer rules.
 /// </para>
 /// </remarks>
 public abstract class ZapSettingsBase
@@ -102,10 +103,16 @@ public abstract class ZapSettingsBase
     /// <summary>
     /// Names of environment variables forwarded WITHOUT a value (<c>docker run -e NAME</c>),
     /// so the value is inherited from the runner's environment rather than written
-    /// into the command line. Use for tokens and cookies referenced as <c>${NAME}</c>
-    /// in an automation plan.
+    /// into the command line. Use for tokens and cookies an automation plan reads.
     /// </summary>
     public List<string> PassthroughEnvironmentVariables { get; } = new();
+
+    /// <summary>
+    /// Environment variables whose value is a <see cref="Secret"/>. The value is set on the
+    /// spawned process, forwarded into the container by name only, and registered on
+    /// <see cref="CommandPlan.Secrets"/> so that Tamp redacts it.
+    /// </summary>
+    public Dictionary<string, Secret> SecretEnvironmentVariables { get; } = new();
 
     /// <summary>Working directory for the spawned process.</summary>
     public string? WorkingDirectory { get; set; }
@@ -191,7 +198,7 @@ public abstract class ZapSettingsBase
         foreach (var (name, value) in EnvironmentVariables) { args.Add("-e"); args.Add($"{name}={value}"); }
         // Value-less -e inherits from the runner's environment: keeps secrets
         // out of the process table and out of the plan file.
-        foreach (var name in PassthroughEnvironmentVariables) { args.Add("-e"); args.Add(name); }
+        foreach (var name in PassthroughEnvironmentVariables.Union(SecretEnvironmentVariables.Keys)) { args.Add("-e"); args.Add(name); }
 
         args.AddRange(ExtraDockerArguments);
         args.Add(Image);
@@ -204,17 +211,26 @@ public abstract class ZapSettingsBase
             Arguments = args,
             // Docker mode passes env through -e flags; the child process here is
             // the docker client, which only needs the passthrough values present.
-            Environment = new Dictionary<string, string>(EnvironmentVariables),
+            Environment = BuildProcessEnvironment(),
             WorkingDirectory = WorkingDirectory,
+            Secrets = [.. SecretEnvironmentVariables.Values],
         };
+    }
+
+    private Dictionary<string, string> BuildProcessEnvironment()
+    {
+        var env = new Dictionary<string, string>(EnvironmentVariables);
+        foreach (var (name, secret) in SecretEnvironmentVariables) env[name] = secret.Reveal();
+        return env;
     }
 
     private CommandPlan BuildLocalPlan(List<string> zapArgs) => new()
     {
         Executable = ZapCommand ?? EntryPoint,
         Arguments = zapArgs,
-        Environment = new Dictionary<string, string>(EnvironmentVariables),
+        Environment = BuildProcessEnvironment(),
         WorkingDirectory = WorkingDirectory,
+        Secrets = [.. SecretEnvironmentVariables.Values],
     };
 
     internal static string Invariant(int value) => value.ToString(CultureInfo.InvariantCulture);
@@ -239,12 +255,24 @@ public static class ZapSettingsBaseExtensions
     /// <summary>
     /// Forward an environment variable by NAME only, inheriting its value from the
     /// runner. The value never appears on the command line or in the plan file —
-    /// use this for bearer tokens and session cookies referenced as <c>${NAME}</c>
-    /// in an automation plan.
+    /// use this for the bearer token or session cookie an automation plan reads.
     /// </summary>
     public static T SetSecretEnvironmentVariable<T>(this T s, string name) where T : ZapSettingsBase
     {
         s.PassthroughEnvironmentVariables.Add(name);
+        return s;
+    }
+
+    /// <summary>
+    /// Give ZAP an environment variable whose value is a Tamp <see cref="Secret"/>. As with the
+    /// name-only overload the value never appears on the command line or in the plan file; it
+    /// does not have to be in the runner's environment, and Tamp redacts it from the build's output.
+    /// </summary>
+    public static T SetSecretEnvironmentVariable<T>(this T s, string name, Secret value) where T : ZapSettingsBase
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(value);
+        s.SecretEnvironmentVariables[name] = value;
         return s;
     }
 }
@@ -330,10 +358,10 @@ public sealed class ZapPackagedScanSettings : ZapSettingsBase
     /// <summary>API definition format for <see cref="ZapPackagedScanKind.Api"/> (<c>-f</c>): <c>openapi</c>, <c>graphql</c>, or <c>soap</c>.</summary>
     public string? ApiFormat { get; set; }
 
-    /// <summary>HOST path for the JSON report (<c>-J</c>).</summary>
+    /// <summary>HOST path for the JSON report (<c>-J</c>). ZAP does not create its directory.</summary>
     public string? JsonReportFile { get; set; }
 
-    /// <summary>HOST path for the HTML report (<c>-r</c>).</summary>
+    /// <summary>HOST path for the HTML report (<c>-r</c>). ZAP does not create its directory.</summary>
     public string? HtmlReportFile { get; set; }
 
     /// <summary>Spider for this many minutes (<c>-m</c>).</summary>
@@ -373,13 +401,25 @@ public sealed class ZapPackagedScanSettings : ZapSettingsBase
     {
         yield return "-t"; yield return Target!;
         if (Kind == ZapPackagedScanKind.Api) { yield return "-f"; yield return ApiFormat!; }
-        if (!string.IsNullOrEmpty(JsonReportFile)) { yield return "-J"; yield return ToContainerPath(JsonReportFile!, nameof(JsonReportFile)); }
-        if (!string.IsNullOrEmpty(HtmlReportFile)) { yield return "-r"; yield return ToContainerPath(HtmlReportFile!, nameof(HtmlReportFile)); }
+        if (!string.IsNullOrEmpty(JsonReportFile)) { yield return "-J"; yield return ToReportPath(JsonReportFile!, nameof(JsonReportFile)); }
+        if (!string.IsNullOrEmpty(HtmlReportFile)) { yield return "-r"; yield return ToReportPath(HtmlReportFile!, nameof(HtmlReportFile)); }
         if (SpiderMinutes is int m) { yield return "-m"; yield return Invariant(m); }
         if (AjaxSpider) yield return "-j";
         if (IgnoreWarnings) yield return "-I";
         if (Debug) yield return "-d";
         if (PassiveScanTimeoutMinutes is int t) { yield return "-T"; yield return Invariant(t); }
+    }
+
+    // In a container the scripts resolve report names against /zap/wrk/, and zap-baseline.py does so
+    // by plain concatenation: /zap/wrk/zap.json would become /zap/wrk/zap/wrk/zap.json, which cannot
+    // be written. So give the name relative to that directory.
+    private string ToReportPath(string hostPath, string parameterName)
+    {
+        const string scriptBase = "/zap/wrk/";
+        var path = ToContainerPath(hostPath, parameterName);
+        return RunMode == ZapRunMode.Docker && path.StartsWith(scriptBase, StringComparison.Ordinal)
+            ? path[scriptBase.Length..]
+            : path;
     }
 
     /// <summary>Packaged scans replace <c>zap.sh</c> with their own script.</summary>

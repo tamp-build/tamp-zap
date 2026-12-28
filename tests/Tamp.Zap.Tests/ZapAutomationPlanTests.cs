@@ -115,9 +115,32 @@ public class ZapAutomationPlanTests
     {
         var yaml = ZapAutomationPlan.Api(Target, $"{Target}/openapi/v1.json");
 
-        Assert.Contains("type: openapi", yaml, StringComparison.Ordinal);
-        Assert.Contains($"{Target}/openapi/v1.json", yaml, StringComparison.Ordinal);
+        // openapi has no `endpoint`: with neither apiUrl nor apiFile it imports nothing (#22).
+        Assert.Equal(
+            ["context: api", $"apiUrl: \"{Target}/openapi/v1.json\"", $"targetUrl: \"{Target}\""],
+            Parameters(yaml, "openapi"));
         Assert.Contains("type: activeScan", yaml, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("https://x.test/v1.json", "apiUrl")]
+    [InlineData("HTTP://x.test/v1.json", "apiUrl")]
+    [InlineData("${SPEC_URL}", "apiUrl")]
+    [InlineData("/zap/wrk/spec.json", "apiFile")]
+    [InlineData("specs/v1.yaml", "apiFile")]
+    public void Api_profile_names_the_definition_by_what_it_is(string definition, string key)
+    {
+        var parameters = Parameters(ZapAutomationPlan.Api(Target, definition), "openapi");
+
+        Assert.Contains($"{key}: \"{definition}\"", parameters);
+        Assert.Single(parameters, p => p.StartsWith("api", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Api_profile_target_url_has_no_trailing_slash()
+    {
+        // ZAP reads "/" as a path and drops the definition's own base path.
+        Assert.Contains($"targetUrl: \"{Target}\"", Parameters(ZapAutomationPlan.Api(Target + "/", "spec.json"), "openapi"));
     }
 
     [Fact]
@@ -125,27 +148,67 @@ public class ZapAutomationPlanTests
     {
         var yaml = ZapAutomationPlan.Api(Target, $"{Target}/graphql", graphql: true);
 
-        Assert.Contains("type: graphql", yaml, StringComparison.Ordinal);
+        // graphql has no `context`; ZAP warns about it and exits 2 (#22).
+        Assert.Equal([$"endpoint: \"{Target}/graphql\""], Parameters(yaml, "graphql"));
         Assert.DoesNotContain("type: openapi", yaml, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Api_profile_emits_a_token_placeholder_not_a_token()
+    public void GraphQl_profile_passes_the_schema_location()
+    {
+        var yaml = ZapAutomationPlan.GraphQl(Target, $"{Target}/graphql", schemaUrl: $"{Target}/schema", schemaFile: "s.graphql");
+
+        Assert.Equal(
+            [$"endpoint: \"{Target}/graphql\"", $"schemaUrl: \"{Target}/schema\"", "schemaFile: \"s.graphql\""],
+            Parameters(yaml, "graphql"));
+        Assert.Contains("type: activeScan", yaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Credential_profiles_do_not_use_a_replacer_rule()
+    {
+        foreach (var yaml in CredentialProfiles())
+        {
+            // ZAP rejects matchType request_header (#20) and sends ${VAR} in a rule literally (#21).
+            Assert.DoesNotContain("replacer", yaml, StringComparison.Ordinal);
+            Assert.DoesNotContain("request_header", yaml, StringComparison.Ordinal);
+            Assert.DoesNotContain("${", yaml, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void Credential_profiles_check_the_variable_and_install_the_sender_before_any_request()
+    {
+        foreach (var yaml in CredentialProfiles())
+        {
+            var jobs = Lines(yaml).Where(l => l.StartsWith("- type: ", StringComparison.Ordinal)).Select(l => l[8..]).ToList();
+            Assert.Equal(["script", "script", "script"], jobs.Take(3));
+            Assert.DoesNotContain("script", jobs.Skip(3));
+
+            Assert.Contains("action: run", yaml, StringComparison.Ordinal);
+            Assert.Contains("if (!credential) throw new Error(", yaml, StringComparison.Ordinal);
+            Assert.Contains("type: httpsender", yaml, StringComparison.Ordinal);
+            // The credential is for the target only, never for a third-party host a page refers to.
+            Assert.Contains("if (siteOf(headers.getURI()) !== target) return;", yaml, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void Api_profile_names_the_token_variable_and_reads_it_inside_zap()
     {
         var yaml = ZapAutomationPlan.Api(Target, $"{Target}/openapi/v1.json", tokenEnvVar: "MY_TOKEN");
 
         // The whole point: the plan is a build artifact that may be committed
         // or archived, so it must reference the secret, never contain it.
-        Assert.Contains("${MY_TOKEN}", yaml, StringComparison.Ordinal);
-        Assert.Contains("Bearer ${MY_TOKEN}", yaml, StringComparison.Ordinal);
-        Assert.Contains("matchString: Authorization", yaml, StringComparison.Ordinal);
+        Assert.Contains("System.getenv(\"MY_TOKEN\")", yaml, StringComparison.Ordinal);
+        Assert.Contains("headers.setHeader(\"Authorization\", \"Bearer \" + credential);", yaml, StringComparison.Ordinal);
     }
 
     [Fact]
     public void Api_profile_defaults_to_the_conventional_token_var()
     {
         var yaml = ZapAutomationPlan.Api(Target, $"{Target}/openapi/v1.json");
-        Assert.Contains($"${{{ZapAutomationPlan.DefaultTokenEnvVar}}}", yaml, StringComparison.Ordinal);
+        Assert.Contains($"System.getenv(\"{ZapAutomationPlan.DefaultTokenEnvVar}\")", yaml, StringComparison.Ordinal);
     }
 
     // ------------------------------------------------------------------
@@ -164,12 +227,13 @@ public class ZapAutomationPlanTests
     }
 
     [Fact]
-    public void Spa_profile_emits_a_cookie_placeholder_not_a_cookie()
+    public void Spa_profile_names_the_cookie_variable_and_reads_it_inside_zap()
     {
         var yaml = ZapAutomationPlan.Spa(Target, cookieName: "tamp.findings.auth", cookieEnvVar: "MY_COOKIE");
 
-        Assert.Contains("tamp.findings.auth=${MY_COOKIE}", yaml, StringComparison.Ordinal);
-        Assert.Contains("matchString: Cookie", yaml, StringComparison.Ordinal);
+        Assert.Contains("System.getenv(\"MY_COOKIE\")", yaml, StringComparison.Ordinal);
+        Assert.Contains("var name = \"tamp.findings.auth\";", yaml, StringComparison.Ordinal);
+        Assert.Contains("headers.setHeader(\"Cookie\", cookies.concat(name + \"=\" + credential)", yaml, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -209,6 +273,7 @@ public class ZapAutomationPlanTests
     {
         Assert.Throws<ArgumentNullException>(() => ZapAutomationPlan.Anonymous(null!));
         Assert.Throws<ArgumentNullException>(() => ZapAutomationPlan.Api(Target, null!));
+        Assert.Throws<ArgumentNullException>(() => ZapAutomationPlan.GraphQl(Target, null!));
         Assert.Throws<ArgumentNullException>(() => ZapAutomationPlan.Spa(null!));
         Assert.Throws<ArgumentNullException>(() => ZapAutomationPlan.Write(null!, "x"));
     }
@@ -219,7 +284,8 @@ public class ZapAutomationPlanTests
         // Not untrusted input, but an unescaped quote would silently produce
         // a plan ZAP can't parse — a confusing failure a long way from here.
         var yaml = ZapAutomationPlan.Spa(Target, cookieName: "we\"ird");
-        Assert.Contains("we\\\"ird", yaml, StringComparison.Ordinal);
+        Assert.Contains("var name = \"we\\u0022ird\";", yaml, StringComparison.Ordinal);
+        Assert.Contains("apiFile: \"we\\\"ird.json\"", ZapAutomationPlan.Api(Target, "we\"ird.json"), StringComparison.Ordinal);
     }
 
     // ------------------------------------------------------------------
@@ -319,6 +385,24 @@ public class ZapAutomationPlanTests
     [Fact]
     public void Sarif_report_name_rejects_null()
         => Assert.Throws<ArgumentNullException>(() => ZapAutomationPlan.SarifReportFileOnDisk(null!));
+
+    private static List<string> Lines(string yaml) =>
+        [.. yaml.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0)];
+
+    /// <summary>The parameter lines of the one job of this type.</summary>
+    private static List<string> Parameters(string yaml, string jobType) =>
+        [.. Lines(yaml)
+            .SkipWhile(l => l != $"- type: {jobType}")
+            .Skip(2)
+            .TakeWhile(l => !l.StartsWith("- type: ", StringComparison.Ordinal))];
+
+    private static IEnumerable<string> CredentialProfiles() =>
+    [
+        ZapAutomationPlan.Api(Target, $"{Target}/openapi/v1.json"),
+        ZapAutomationPlan.Api(Target, $"{Target}/graphql", graphql: true),
+        ZapAutomationPlan.GraphQl(Target, $"{Target}/graphql", schemaFile: "s.graphql"),
+        ZapAutomationPlan.Spa(Target),
+    ];
 
     private static IEnumerable<string> AllProfiles() =>
     [
