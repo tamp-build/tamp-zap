@@ -5,6 +5,34 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28 - Authenticated scans authenticate, and baseline reports are written
+
+Everything below was run against `ghcr.io/zaproxy/zaproxy:stable` (ZAP 2.17.1), before and after.
+
+### Fixed
+
+- **`ZapAutomationPlan.Api` and `Spa` produced plans that ZAP refused to run** (#20). They used a replacer rule with `matchType: request_header`, which is not a ZAP value; ZAP exited 1 without sending a request. Everyone using either profile was affected.
+
+- **The credential in those plans would have been sent as the literal text `${ZAP_AUTH_TOKEN}`** (#21), because ZAP does not expand variables in replacer rules. The plans no longer use one. They carry a small ZAP HTTP Sender script that reads the environment variable inside ZAP and adds the bearer token or the cookie.
+
+  The scan credential is replaced with `********` in the reports the plan writes. If that cannot be done, the plan fails and writes no report.
+
+  The credential now goes only to the target's own scheme, host and port, and `Spa` keeps a request's other cookies. If the variable is missing or empty in ZAP's environment, the plan fails before scanning, where it would otherwise have scanned only what answers without a login.
+
+- **`Api` never imported an OpenAPI definition, and with `graphql: true` always ended with exit code 2** (#22). It gave `openapi` a parameter that job does not have (`endpoint`, now `apiUrl` or `apiFile`) and `graphql` one that it does not have (`context`, now gone). OpenAPI requests now go to `target` even when the definition names another server.
+
+- **`Zap.PackagedScan` with `Kind = Baseline` wrote no JSON or HTML report** (#23): ZAP looked for `/zap/wrk/zap/wrk/zap.json`, and the scan's exit code did not show it. Report paths are now given relative to `/zap/wrk`. `Full` and `Api` scans wrote their reports before and still do.
+
+### Added
+
+- `SetSecretEnvironmentVariable(name, Secret)`: takes the value from a Tamp `Secret` instead of the runner's environment. It is still forwarded into the container by name only, and is registered on `CommandPlan.Secrets` so Tamp redacts it.
+- `ZapAutomationPlan.GraphQl(...)`: the API profile for GraphQL with `schemaUrl` and `schemaFile`, for an endpoint that does not allow introspection.
+
+### After upgrading
+
+- Existing calls need no change: keep `SetSecretEnvironmentVariable("ZAP_AUTH_TOKEN")` (the token without `Bearer`) or `SetSecretEnvironmentVariable("ZAP_SESSION_COOKIE")` (the cookie's value without its name). Regenerate any plan file you saved or committed.
+- **`Api` and `Spa` scans now really run, logged in, and active scanning writes.** Check that `target` is a disposable environment before the first run, and expect findings that were not there before.
+
 ## [0.3.0] - 2026-11-20 - .NET 11 in, .NET 8 and .NET 9 out
 
 ### Changed

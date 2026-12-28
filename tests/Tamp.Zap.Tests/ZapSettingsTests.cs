@@ -144,6 +144,27 @@ public class ZapSettingsTests
         Assert.DoesNotContain(plan.Arguments, a => a.StartsWith("ZAP_AUTH_TOKEN=", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(ZapRunMode.Docker)]
+    [InlineData(ZapRunMode.Local)]
+    public void A_secret_value_reaches_the_process_environment_and_nothing_else(ZapRunMode mode)
+    {
+        var work = TempWork();
+        var secret = new Secret("api token", "made-up-token");
+        var plan = Zap.Automation(s => s
+            .SetRunMode(mode)
+            .SetWorkDirectory(work)
+            .SetPlanFile((work / "plan.yaml").Value)
+            .SetSecretEnvironmentVariable("ZAP_AUTH_TOKEN")
+            .SetSecretEnvironmentVariable("ZAP_AUTH_TOKEN", secret));
+
+        Assert.Equal("made-up-token", plan.Environment["ZAP_AUTH_TOKEN"]);
+        Assert.Same(secret, Assert.Single(plan.Secrets));
+        Assert.DoesNotContain(plan.Arguments, a => a.Contains("made-up-token", StringComparison.Ordinal));
+        // Forwarded into the container by name, once.
+        Assert.Equal(mode == ZapRunMode.Docker ? 1 : 0, plan.Arguments.Count(a => a == "ZAP_AUTH_TOKEN"));
+    }
+
     [Fact]
     public void Non_secret_env_vars_are_forwarded_with_their_value()
     {
@@ -261,21 +282,56 @@ public class ZapSettingsTests
         Assert.Contains("Target is required", ex.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void Packaged_scan_translates_report_paths()
+    [Theory]
+    [InlineData(ZapPackagedScanKind.Baseline)]
+    [InlineData(ZapPackagedScanKind.Full)]
+    [InlineData(ZapPackagedScanKind.Api)]
+    public void Packaged_scan_translates_report_paths(ZapPackagedScanKind kind)
     {
         var work = TempWork();
         var plan = Zap.PackagedScan(s => s
             .SetWorkDirectory(work)
+            .SetKind(kind)
+            .SetApiFormat("openapi")
             .SetTarget("https://example.test")
             .SetJsonReportFile((work / "out.json").Value)
+            .SetHtmlReportFile((work / "sub" / "out.html").Value)
             .SetAjaxSpider()
             .SetSpiderMinutes(3));
 
         var args = plan.Arguments.ToList();
-        Assert.Equal("/zap/wrk/out.json", args[args.IndexOf("-J") + 1]);
+        // Relative to /zap/wrk: zap-baseline.py puts that in front of whatever it is given (#23).
+        Assert.Equal("out.json", args[args.IndexOf("-J") + 1]);
+        Assert.Equal("sub/out.html", args[args.IndexOf("-r") + 1]);
         Assert.Equal("3", args[args.IndexOf("-m") + 1]);
         Assert.Contains("-j", args);
+    }
+
+    [Fact]
+    public void Packaged_scan_report_outside_the_scripts_directory_stays_absolute()
+    {
+        // The scripts write to /zap/wrk whatever this wrapper mounts, so a relative name would
+        // miss a mount that is somewhere else.
+        var work = TempWork();
+        var plan = Zap.PackagedScan(s => s
+            .SetWorkDirectory(work)
+            .SetContainerWorkDirectory("/mnt/scan")
+            .SetTarget("https://example.test")
+            .SetJsonReportFile((work / "out.json").Value));
+
+        Assert.Contains("/mnt/scan/out.json", plan.Arguments);
+    }
+
+    [Fact]
+    public void Packaged_scan_report_outside_the_work_dir_is_refused()
+    {
+        var outside = AbsolutePath.CreateTempDirectory("tamp-zap-outside") / "out.json";
+        var ex = Assert.Throws<InvalidOperationException>(() => Zap.PackagedScan(s => s
+            .SetWorkDirectory(TempWork())
+            .SetTarget("https://example.test")
+            .SetJsonReportFile(outside.Value)));
+
+        Assert.Contains("not beneath WorkDirectory", ex.Message, StringComparison.Ordinal);
     }
 
     // ------------------------------------------------------------------
